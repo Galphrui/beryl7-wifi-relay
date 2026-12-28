@@ -1,0 +1,7 @@
+.DS_Store
+**/.DS_Store
+android-portal/build/
+android-portal/keystore/
+android-portal/dist/*.idsig
+android-portal/dist/*-debug.apk
+*.tmp

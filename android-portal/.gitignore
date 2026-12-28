@@ -1,0 +1,9 @@
+# Build artifacts / local signing key
+build/
+keystore/
+dist/*.idsig
+dist/*-debug.apk
+*.iml
+.idea/
+.gradle/
+local.properties

@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0c1118">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Beryl 7 切换">
+<title>Beryl 7 · 出门切换</title>
+<meta name="description" content="Beryl 7 本机出门切换页：查看当前生效上行来源、在线状态与出口 IP，并切换网线 WAN / USB 共享 / Wi-Fi 中转。">
+<style>
+:root { --bg:#0f141b; --panel:#171e28; --panel2:#1d2633; --line:#2a3646; --text:#e6edf5; --muted:#93a4b8; --accent:#4ea1ff; --accent2:#35c48d; --warn:#f0b429; --danger:#ff6b6b; --radius:12px; }
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust:100%; text-size-adjust:100%; }
+html, body { margin:0; padding:0; background:var(--bg); color:var(--text); font-family:-apple-system,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif; font-size:14px; }
+button, input { font-family:inherit; font-size:14px; }
+@media (hover:none) and (pointer:coarse) { input, select, textarea { font-size:16px; } }
+.topbar { display:flex; align-items:center; justify-content:space-between; padding:14px 18px; background:#0c1118; border-bottom:1px solid var(--line); position:sticky; top:0; z-index:10; }
+.topbar h1 { font-size:17px; margin:0; letter-spacing:.3px; }
+.topbar .sub { color:var(--muted); font-size:11.5px; margin-top:2px; }
+main { padding:14px 14px 40px; max-width:760px; margin:0 auto; }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:14px 16px; margin-bottom:12px; }
+.panel h3 { margin:0 0 10px; font-size:14px; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.muted { color:var(--muted); font-size:12px; line-height:1.6; }
+.mt8 { margin-top:8px; } .mt12 { margin-top:12px; }
+.btn { background:var(--panel2); color:var(--text); border:1px solid var(--line); padding:9px 14px; border-radius:9px; cursor:pointer; }
+.btn:hover { border-color:var(--accent); }
+.btn.primary { background:#1b3a5c; border-color:#2f6ea8; }
+.btn.green { background:#173d2d; border-color:#2b6b4f; }
+.btn.danger { background:#3d1b1b; border-color:#7a3333; }
+.btn.small { padding:5px 9px; font-size:12px; border-radius:7px; }
+.btn:disabled { opacity:.45; cursor:not-allowed; }
+.badge { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:11px; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
+.badge.ok { color:var(--accent2); border-color:#245c45; background:#12261e; }
+.badge.bad { color:var(--danger); border-color:#5c2a2a; background:#261414; }
+.badge.warn { color:var(--warn); border-color:#5c4a1f; background:#241f10; }
+.badge.cur { color:var(--accent); border-color:#2f6ea8; background:#13243a; }
+.hero { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
+.hero .big { font-size:20px; font-weight:700; }
+.kv { display:flex; justify-content:space-between; gap:10px; padding:5px 0; border-bottom:1px dashed #223042; font-size:12.5px; }
+.kv:last-child { border-bottom:0; }
+.kv .k { color:var(--muted); flex:0 0 auto; max-width:44%; }
+.kv .v { flex:1 1 auto; min-width:0; text-align:right; word-break:normal; overflow-wrap:anywhere; }
+.mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; }
+.src { background:var(--panel2); border:1px solid var(--line); border-radius:11px; padding:12px 14px; margin-top:10px; }
+.src.active { border-color:#2f6ea8; }
+.src-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }
+.src-name { font-weight:600; font-size:15px; }
+.banner { border:1px solid #5c4a1f; background:#241f10; color:#f5d48a; border-radius:10px; padding:10px 12px; font-size:12.5px; line-height:1.6; margin-bottom:12px; }
+.banner.bad { border-color:#5c2a2a; background:#261414; color:#ffb3b3; }
+.banner.ok { border-color:#245c45; background:#12261e; color:#a7e8c9; }
+.field { display:flex; flex-direction:column; gap:5px; margin-bottom:10px; }
+.field label { color:var(--muted); font-size:12px; }
+.field input { background:#0f151d; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px 11px; width:100%; }
+.hidden { display:none !important; }
+.result { white-space:pre-wrap; word-break:break-all; background:#0b1017; border:1px solid var(--line); border-radius:8px; padding:10px; font-size:12.5px; line-height:1.6; color:#cfe3f7; }
+.foot { color:var(--muted); font-size:11.5px; line-height:1.7; text-align:center; margin-top:16px; }
+.spin { display:inline-block; width:12px; height:12px; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:sp 1s linear infinite; vertical-align:-2px; }
+@keyframes sp { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div>
+    <h1>Beryl 7 · 出门切换</h1>
+    <div class="sub">GL-MT3600BE · 本机页面 http://192.168.10.1/beryl-switch/</div>
+  </div>
+  <div class="row">
+    <span class="badge" id="connBadge">检查中…</span>
+    <button class="btn small" id="refreshBtn">刷新</button>
+  </div>
+</div>
+
+<main>
+  <div id="lanBanner" class="banner bad hidden">当前不在 Beryl 7 局域网：请先连 Wi-Fi <b>RA-5G</b>（或 RA-2.4G），再打开 <span class="mono">http://192.168.10.1/beryl-switch/</span>。不在同一网段时无法查看或切换。</div>
+  <div id="wxHint" class="banner hidden">当前在微信内打开：出门请先连 Wi-Fi <b>RA-5G</b>（或 RA-2.4G）；切换前会弹窗确认，失败可一键恢复。</div>
+  <div id="msgBanner" class="banner hidden"></div>
+
+  <!-- 主界面 -->
+  <div id="mainView" class="hidden">
+    <div class="panel">
+      <div class="hero">
+        <div>
+          <div class="muted">当前生效来源</div>
+          <div class="big" id="activeLabel">-</div>
+        </div>
+        <div style="text-align:right">
+          <div class="muted">出口 IP（经当前上行探测）</div>
+          <div class="big mono" id="egressIp">-</div>
+        </div>
+      </div>
+      <div class="kv mt12"><span class="k">内核默认路由（ip route get）</span><span class="v mono" id="curRoute">-</span></div>
+      <div class="kv"><span class="k">全部默认路由</span><span class="v mono" id="allRoutes">-</span></div>
+      <div class="kv"><span class="k">模式 / 自动顺序</span><span class="v mono" id="modeText">-</span></div>
+      <div class="kv"><span class="k">刷新时间</span><span class="v mono" id="tsText">-</span></div>
+    </div>
+
+    <div class="panel">
+      <h3>上行来源 <span class="muted" id="srcHint">点击「切到这里」修改 WAN 接口 metric（先备份，失败自动恢复）</span></h3>
+      <div id="sourcesRoot"><div class="muted">加载中…</div></div>
+    </div>
+
+    <div class="panel">
+      <h3>切换结果</h3>
+      <div class="result" id="resultBox">（尚未切换）</div>
+      <div class="row mt12">
+        <button class="btn danger" id="restoreBtn">一键恢复上一状态</button>
+        <span class="muted">恢复为最近一次切换前的 metric 与默认路由。</span>
+      </div>
+    </div>
+
+    <div class="foot">
+      页面与接口同源：/beryl-switch/ 与 /cgi-bin/beryl-switch-api（不覆盖 LuCI）。<br>
+      切换仅调整 /etc/config/network 中各上行的 metric（数字越小越优先），由 netifd 自动重载路由；每次切换前自动备份到 /etc/beryl-switch/backup/。<br>
+      Wi-Fi 中转的扫描 / 连接 / 记住网络 / 自动顺序请在「统一管理台」App 的「Beryl 7 · 网络来源」页操作。<br>
+      sysupgrade 后重装：<span class="mono">sh /etc/beryl-switch/install.sh</span>（安装包保存在 /etc/beryl-switch/）。
+    </div>
+  </div>
+</main>
+
+<script>
+(function () {
+  var API = '/cgi-bin/beryl-switch-api';
+  var LAST = null;
+  var busy = false;
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]; }); }
+  function show(el, on) { el.classList.toggle('hidden', !on); }
+  function msg(text, kind) {
+    var b = $('msgBanner');
+    if (!text) { show(b, false); return; }
+    b.className = 'banner ' + (kind || '');
+    b.textContent = text;
+    show(b, true);
+  }
+
+  function apiPost(body) {
+    var payload = {};
+    for (var k in body) payload[k] = body[k];
+    return fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store', body: JSON.stringify(payload) }).then(function (r) {
+      return r.json().then(function (j) { j._http = r.status; return j; });
+    });
+  }
+  function apiGet() {
+    return apiPost({ action: 'status' });
+  }
+
+  function renderSources(data) {
+    var root = $('sourcesRoot');
+    var srcs = data.sources || [];
+    if (!srcs.length) { root.innerHTML = '<div class="muted">未配置任何来源（检查 /etc/beryl-switch/sources.conf）</div>'; return; }
+    root.innerHTML = srcs.map(function (s) {
+      var statusBadge = s.active ? '<span class="badge cur">当前生效</span>' : (s.portal ? '<span class="badge warn">需要网页认证</span>' : (s.up ? '<span class="badge ok">在线</span>' : '<span class="badge bad">' + (s.id === 'wwan' ? '未连接' : '离线') + '</span>'));
+      var canSwitch = s.up && !s.active && !busy;
+      var btn = s.active
+        ? '<button class="btn small" disabled>当前来源</button>'
+        : '<button class="btn small primary" data-switch="' + esc(s.id) + '"' + (canSwitch ? '' : ' disabled') + '>切到这里</button>';
+      return '<div class="src' + (s.active ? ' active' : '') + '">' +
+        '<div class="src-head"><div class="src-name">' + esc(s.label) + '</div><div class="row">' + statusBadge + '</div></div>' +
+        '<div class="kv"><span class="k">接口 / 设备</span><span class="v mono">' + esc(s.iface) + ' / ' + esc(s.device || '-') + '</span></div>' +
+        (s.id === 'wwan' && s.ssid ? '<div class="kv"><span class="k">上游 SSID</span><span class="v mono">' + esc(s.ssid) + (s.signal ? ' · ' + esc(s.signal) + ' dBm' : '') + '</span></div>' : '') +
+        (s.note ? '<div class="kv"><span class="k">提示</span><span class="v">' + esc(s.note) + '</span></div>' : '') +
+        '<div class="kv"><span class="k">IP 地址</span><span class="v mono">' + esc(s.ip || '-') + '</span></div>' +
+        '<div class="kv"><span class="k">网关</span><span class="v mono">' + esc(s.gateway || '-') + '</span></div>' +
+        '<div class="kv"><span class="k">延迟（ping 网关）</span><span class="v mono">' + (s.latency_ms ? esc(s.latency_ms) + ' ms' : '无响应') + '</span></div>' +
+        '<div class="kv"><span class="k">metric（越小越优先）</span><span class="v mono">' + esc(s.metric) + '</span></div>' +
+        '<div class="row mt8" style="justify-content:flex-end">' + btn + '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  function render(data) {
+    LAST = data;
+    if (typeof data.client_in_lan === 'boolean') {
+      var inLan = data.client_in_lan;
+      show($('lanBanner'), !inLan);
+      $('connBadge').className = 'badge ' + (inLan ? 'ok' : 'bad');
+      $('connBadge').textContent = inLan ? '局域网 ' + (data.client_ip || '') : '不在 RA-5G 网段';
+    }
+    if (!data.ok) { msg(data.message || '读取状态失败', 'bad'); return; }
+    show($('mainView'), true);
+    $('activeLabel').textContent = data.active_label || '未知（无可用默认路由）';
+    $('egressIp').textContent = data.egress || '探测失败';
+    $('curRoute').textContent = (data.current_dev || '-') + ' · 源地址 ' + (data.current_src || '-');
+    $('allRoutes').textContent = (data.default_routes || []).map(function (r) { return 'via ' + r.via + ' dev ' + r.dev + ' metric ' + r.metric; }).join(' ｜ ') || '-';
+    $('modeText').textContent = (data.mode === 'auto' ? '自动' : '手动') + ' · ' + (data.order || []).join(' > ');
+    $('tsText').textContent = new Date((data.ts || 0) * 1000).toLocaleString();
+    renderSources(data);
+  }
+
+  function refresh(silent) {
+    if (!silent) $('connBadge').textContent = '读取中…';
+    return apiGet().then(function (j) {
+      render(j);
+    }).catch(function (e) {
+      $('connBadge').className = 'badge bad';
+      $('connBadge').textContent = '无法连接';
+      if (!silent) msg('无法连接 Beryl 7 本机接口：' + (e.message || e) + '。请确认手机已连 RA-5G，且地址为 http://192.168.10.1/beryl-switch/', 'bad');
+    });
+  }
+
+  $('refreshBtn').addEventListener('click', function () { refresh(false); });
+
+  $('sourcesRoot').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-switch]');
+    if (!btn || btn.disabled || busy) return;
+    var id = btn.getAttribute('data-switch');
+    var s = ((LAST && LAST.sources) || []).filter(function (x) { return x.id === id; })[0];
+    if (!s) return;
+    if (!window.confirm('确认把上行优先来源切换为「' + s.label + '」？\n\n切换前会自动备份当前 network 配置；切换后自动校验默认路由和出口 IP，校验失败会自动恢复。')) return;
+    busy = true;
+    renderSources(LAST);
+    $('resultBox').textContent = '切换中：正在修改 metric 并等待路由生效…';
+    apiPost({ action: 'switch', target: id }).then(function (j) {
+      busy = false;
+      var lines = [];
+      if (j.ok) {
+        lines.push('✅ ' + (j.message || '切换成功'));
+        if (j.before) lines.push('默认路由/源地址：' + j.before.dev + ' ' + j.before.src + ' → ' + j.after.dev + ' ' + j.after.src);
+        if (j.before) lines.push('出口 IP：' + (j.before.egress || '探测失败') + ' → ' + (j.after.egress || '探测失败'));
+        lines.push('出口 IP 是否变化：' + (j.egress_changed === true ? '是' : (j.egress_changed === false ? '否（同一出口）' : '未知（探测失败）')));
+        lines.push('自动校验：' + (j.verified ? '通过（默认路由已切到目标接口）' : '未通过'));
+      } else {
+        lines.push('❌ ' + (j.message || j.error || '切换失败'));
+        if (j.restored) lines.push('已自动恢复原配置。');
+      }
+      $('resultBox').textContent = lines.join('\n');
+      msg(j.ok ? '切换完成' : (j.message || '切换失败'), j.ok ? 'ok' : 'bad');
+      refresh(true);
+    }).catch(function (e) {
+      busy = false;
+      $('resultBox').textContent = '❌ 请求失败：' + (e.message || e) + '\n请刷新页面查看当前状态（若已切换，可点「一键恢复上一状态」）。';
+      refresh(true);
+    });
+  });
+
+  $('restoreBtn').addEventListener('click', function () {
+    if (busy) return;
+    if (!window.confirm('确认恢复到最近一次切换前的上行配置？')) return;
+    busy = true;
+    $('resultBox').textContent = '恢复中…';
+    apiPost({ action: 'restore' }).then(function (j) {
+      busy = false;
+      $('resultBox').textContent = (j.ok ? '✅ ' : '❌ ') + (j.message || '') + '\n默认路由：' + ((j.current && j.current.dev) || '-') + ' · 源地址 ' + ((j.current && j.current.src) || '-');
+      refresh(true);
+    }).catch(function (e) { busy = false; $('resultBox').textContent = '❌ 恢复失败：' + (e.message || e); });
+  });
+
+  if (/MicroMessenger/i.test(navigator.userAgent || '')) { show($('wxHint'), true); }
+
+  refresh(false);
+  setInterval(function () { if (!busy && !document.hidden) refresh(true); }, 10000);
+})();
+</script>
+</body>
+</html>

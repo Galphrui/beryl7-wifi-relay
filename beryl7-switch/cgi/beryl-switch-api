@@ -1,0 +1,1401 @@
+#!/bin/sh
+# beryl-switch-api: same-origin JSON API for the Beryl 7 uplink switcher page / App.
+# Installed at /www/cgi-bin/beryl-switch-api (uhttpd CGI, runs as root on the router).
+# No password/passcode: it is meant for personal use on the LAN (192.168.10.x)
+# and stays open for convenience; non-LAN clients are refused without any input.
+#
+# Sources: wan (网线), usb (USB 共享), wwan (Wi-Fi 中转). All three are switched with
+# the same mechanism: uci network.<iface>.metric (smaller = higher priority), commit,
+# verify default route + egress IP, auto-rollback on failure.
+# Wi-Fi relay: scan via iwinfo on Beryl 7 radios; STA config in /etc/config/wireless
+# (section wwan_sta, network wwan); remembered upstreams in /etc/config/beryl_switch.
+
+CFG_DIR=${BERYL_SWITCH_CFG:-/etc/beryl-switch}
+SOURCES_CONF=$CFG_DIR/sources.conf
+BACKUP_DIR=$CFG_DIR/backup
+NETWORK_CONF=${BERYL_SWITCH_NETWORK:-/etc/config/network}
+WIRELESS_CONF=${BERYL_SWITCH_WIRELESS:-/etc/config/wireless}
+FIREWALL_CONF=${BERYL_SWITCH_FIREWALL:-/etc/config/firewall}
+TMP=${BERYL_SWITCH_TMP:-/tmp}
+EGRESS_CACHE=$TMP/beryl-switch-egress
+LOCK_DIR=$TMP/beryl-switch.lock
+PORTAL_CACHE=$TMP/beryl-switch-portal
+SCAN_CACHE=$TMP/beryl-switch-scan.tsv
+SCAN_TS=$TMP/beryl-switch-scan.ts
+EGRESS_URLS="http://ip.3322.net/ http://members.3322.org/dyndns/getip http://ifconfig.me/ip"
+TAB=$(printf '\t')
+STA_SEC=wwan_sta
+STA_IFACE=wwan
+
+respond() {
+	code="$1"; body="$2"
+	printf 'Status: %s\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n%s\n' "$code" "$body"
+}
+
+json_esc() {
+	printf '%s' "$1" | LC_ALL=C sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | LC_ALL=C tr -d '\r\n'
+}
+
+jnum() {
+	case "$1" in
+		''|*[!0-9-]*) printf 'null' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+read_body() {
+	n="${CONTENT_LENGTH:-0}"
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	[ "$n" -gt 65536 ] && n=65536
+	[ "$n" -gt 0 ] && dd bs=1 count="$n" 2>/dev/null
+}
+
+jget() { # jget <key> <json> : string/number/bool value for top-level key
+	if command -v jsonfilter >/dev/null 2>&1; then
+		printf '%s' "$2" | jsonfilter -e "@.$1" 2>/dev/null | head -n 1
+		return 0
+	fi
+	printf '%s' "$2" | tr -d '\n' | sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
+client_in_lan() {
+	case "${REMOTE_ADDR:-}" in 192.168.10.*) return 0 ;; *) return 1 ;; esac
+}
+
+# ---------- network helpers ----------
+
+iface_exists() { [ "$(uci -q get network."$1" 2>/dev/null)" = "interface" ]; }
+
+iface_up() {
+	v=$(ubus call network.interface."$1" status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
+	[ "$v" = "true" ]
+}
+
+iface_dev() {
+	d=$(ubus call network.interface."$1" status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+	[ -z "$d" ] && d=$(ubus call network.interface."$1" status 2>/dev/null | jsonfilter -e '@.device' 2>/dev/null)
+	[ -z "$d" ] && d=$(uci -q get network."$1".device 2>/dev/null)
+	[ -z "$d" ] && d=$(uci -q get network."$1".ifname 2>/dev/null)
+	printf '%s' "$d"
+}
+
+iface_ipv4() {
+	ubus call network.interface."$1" status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null
+}
+
+iface_metric() { # iface default_metric
+	m=$(uci -q get network."$1".metric 2>/dev/null)
+	[ -z "$m" ] && m="$2"
+	printf '%s' "$m"
+}
+
+# lowest-metric default route line from the kernel: "<metric> <dev> <via>"
+# NOTE: on this BusyBox/OpenWrt build `ip route show default` also prints
+# connected routes (e.g. "192.168.10.0/24 dev br-lan ..."), so only lines
+# whose first token is exactly "default" are real default routes.
+best_default() {
+	ip route show default 2>/dev/null | awk '$1=="default" {dev=""; via=""; met="0"; for(i=1;i<=NF;i++){ if($i=="dev") dev=$(i+1); if($i=="via") via=$(i+1); if($i=="metric") met=$(i+1); } print met, dev, via}' | sort -n | head -n 1
+}
+
+default_routes_json() {
+	printf '['
+	ip route show default 2>/dev/null | awk '$1=="default"' | while read -r line; do
+		dev=""; via=""; met="0"
+		set -- $line
+		while [ $# -gt 0 ]; do
+			case "$1" in
+				dev) dev="$2"; shift 2 ;;
+				via) via="$2"; shift 2 ;;
+				metric) met="$2"; shift 2 ;;
+				*) shift ;;
+			esac
+		done
+		printf '{"dev":"%s","via":"%s","metric":%s},' "$(json_esc "$dev")" "$(json_esc "$via")" "${met:-0}"
+	done | sed 's/,$//'
+	printf ']'
+}
+
+ping_ms() { # ping_ms <ip> -> integer ms or empty
+	[ -z "$1" ] && return 0
+	ping -c 1 -W 2 "$1" 2>/dev/null | sed -n 's/.*time=\([0-9][0-9.]*\).*/\1/p' | head -n 1 | awk '{printf "%d", $1}'
+}
+
+route_get() { # prints "<dev> <src>"
+	ip route get 223.5.5.5 2>/dev/null | awk '{dev=""; src=""; for(i=1;i<=NF;i++){ if($i=="dev") dev=$(i+1); if($i=="src") src=$(i+1); } print dev, src}'
+}
+
+route_via_for_dev() { # route_via_for_dev <dev> -> gateway via default route of dev
+	[ -z "$1" ] && return 0
+	ip route show default 2>/dev/null | awk -v d="$1" '$1=="default" {for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)==d){ for(j=1;j<=NF;j++) if($j=="via") print $(j+1) }}' | head -n 1
+}
+
+egress_probe() { # egress_probe [force] -> prints ip or empty
+	force="${1:-}"
+	now=$(date +%s)
+	curdev=$(best_default | awk '{print $2}')
+	if [ "$force" != "force" ] && [ -f "$EGRESS_CACHE" ]; then
+		set -- $(cat "$EGRESS_CACHE" 2>/dev/null)
+		ts="${1:-}"; ip="${2:-}"; cdev="${3:-}"
+		if [ -n "$ts" ] && [ -n "$ip" ] && [ $((now - ts)) -lt 20 ] && [ "$cdev" = "$curdev" ]; then
+			printf '%s' "$ip"; return 0
+		fi
+	fi
+	for u in $EGRESS_URLS; do
+		out=$(wget -q -T 5 -O - "$u" 2>/dev/null | head -c 64 | tr -d ' \r\n\t')
+		case "$out" in
+			[0-9]*.[0-9]*.[0-9]*.[0-9]*)
+				if printf '%s' "$out" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+					printf '%s %s %s' "$now" "$out" "$curdev" > "$EGRESS_CACHE" 2>/dev/null
+					printf '%s' "$out"; return 0
+				fi ;;
+		esac
+	done
+	return 0
+}
+
+# ---------- beryl_switch config helpers ----------
+
+cfg_get() { # cfg_get <key> <default>
+	v=$(uci -q get "beryl_switch.settings.$1" 2>/dev/null)
+	[ -z "$v" ] && v="$2"
+	printf '%s' "$v"
+}
+
+ensure_switch_cfg() {
+	[ "$(uci -q get beryl_switch.settings 2>/dev/null)" = "settings" ] || uci -q set beryl_switch.settings=settings
+	[ -z "$(uci -q get beryl_switch.settings.mode 2>/dev/null)" ] && uci -q set beryl_switch.settings.mode=auto
+	[ -z "$(uci -q get beryl_switch.settings.order 2>/dev/null)" ] && uci -q set beryl_switch.settings.order=wan,usb,wwan
+	[ -z "$(uci -q get beryl_switch.settings.ap_radio_changed 2>/dev/null)" ] && uci -q set beryl_switch.settings.ap_radio_changed=0
+	return 0
+}
+
+upstream_sections() {
+	uci show beryl_switch 2>/dev/null | sed -n 's/^beryl_switch\.\([^.=]*\)=upstream$/\1/p'
+}
+
+find_upstream_by_ssid() {
+	for s in $(upstream_sections); do
+		if [ "$(uci -q get beryl_switch."$s".ssid 2>/dev/null)" = "$1" ]; then
+			printf '%s' "$s"; return 0
+		fi
+	done
+	return 1
+}
+
+save_upstream() { # save_upstream <ssid> <key> <band> <encryption>
+	sec=$(find_upstream_by_ssid "$1")
+	[ -z "$sec" ] && sec=$(uci -q add beryl_switch upstream)
+	uci -q set beryl_switch."$sec"=upstream
+	uci -q set beryl_switch."$sec".ssid="$1"
+	uci -q set beryl_switch."$sec".key="$2"
+	uci -q set beryl_switch."$sec".band="$3"
+	uci -q set beryl_switch."$sec".encryption="$4"
+	uci -q set beryl_switch."$sec".ts="$(date +%s)"
+	uci -q commit beryl_switch
+}
+
+last_error_set() { # code message
+	uci -q set beryl_switch.settings.last_error_code="$1"
+	uci -q set beryl_switch.settings.last_error_msg="$2"
+	uci -q commit beryl_switch
+}
+
+last_error_clear() {
+	uci -q delete beryl_switch.settings.last_error_code 2>/dev/null
+	uci -q delete beryl_switch.settings.last_error_msg 2>/dev/null
+	uci -q commit beryl_switch
+}
+
+iface_of_source() { awk -F'|' -v id="$1" '$1==id{print $3; exit}' "$SOURCES_CONF" 2>/dev/null; }
+label_of_source() { awk -F'|' -v id="$1" '$1==id{print $2; exit}' "$SOURCES_CONF" 2>/dev/null; }
+
+order_ids() { # normalized space separated order of source ids
+	o=$(cfg_get order "wan,usb,wwan")
+	out=""
+	for id in $(printf '%s' "$o" | tr ',' ' '); do
+		grep -q "^$id|" "$SOURCES_CONF" 2>/dev/null || continue
+		case " $out " in *" $id "*) continue ;; esac
+		out="$out $id"
+	done
+	for id in $(awk -F'|' '$1!~/^#/ && $1!=""{print $1}' "$SOURCES_CONF" 2>/dev/null); do
+		case " $out " in *" $id "*) ;; *) out="$out $id" ;; esac
+	done
+	printf '%s' "$out" | sed 's/^ //'
+}
+
+order_json() { # order_json "wan usb wwan" -> ["wan","usb","wwan"]
+	printf '['
+	first=1
+	for id in $1; do
+		[ "$first" = "1" ] || printf ','
+		printf '"%s"' "$(json_esc "$id")"
+		first=0
+	done
+	printf ']'
+}
+
+apply_order_metrics() { # apply_order_metrics [space separated order ids]
+	ord="${1:-$(order_ids)}"
+	m=10; changed=0
+	for id in $ord; do
+		iface=$(iface_of_source "$id"); [ -z "$iface" ] && continue
+		iface_exists "$iface" || continue
+		cur=$(uci -q get network."$iface".metric 2>/dev/null)
+		if [ "$cur" != "$m" ]; then
+			uci -q set network."$iface".metric="$m"
+			changed=1
+		fi
+		m=$((m + 10))
+	done
+	[ "$changed" = "1" ] && uci -q commit network
+	return 0
+}
+
+expected_auto_source() { # echo "<id> <dev>" of first available source in order
+	ord="${1:-$(order_ids)}"
+	for id in $ord; do
+		iface=$(iface_of_source "$id"); [ -z "$iface" ] && continue
+		iface_exists "$iface" || continue
+		iface_up "$iface" || continue
+		ip=$(iface_ipv4 "$iface"); [ -z "$ip" ] && continue
+		if [ "$id" = "wwan" ]; then
+			set -- $(portal_state)
+			[ "${1:-0}" = "1" ] && continue
+		fi
+		dev=$(iface_dev "$iface")
+		[ -z "$dev" ] && continue
+		printf '%s %s' "$id" "$dev"
+		return 0
+	done
+	return 1
+}
+
+# ---------- Wi-Fi helpers (radio / iface / scan / portal) ----------
+
+wifi_radios() {
+	uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'
+}
+
+wifi_iface_sections() {
+	uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'
+}
+
+radio_band() { # echo 2.4g or 5g
+	r="$1"
+	b=$(uci -q get wireless."$r".band 2>/dev/null)
+	case "$b" in 2g|2.4g) echo "2.4g"; return 0 ;; 5g) echo "5g"; return 0 ;; esac
+	hm=$(uci -q get wireless."$r".hwmode 2>/dev/null)
+	case "$hm" in 11g|11b) echo "2.4g"; return 0 ;; 11a) echo "5g"; return 0 ;; esac
+	ch=$(uci -q get wireless."$r".channel 2>/dev/null)
+	case "$ch" in
+		''|auto) echo "5g" ;;
+		*) if [ "$ch" -le 14 ] 2>/dev/null; then echo "2.4g"; else echo "5g"; fi ;;
+	esac
+}
+
+radio_for_band() {
+	for r in $(wifi_radios); do
+		if [ "$(radio_band "$r")" = "$1" ]; then
+			printf '%s' "$r"; return 0
+		fi
+	done
+	return 1
+}
+
+ap_sec_on_radio() { # ap_sec_on_radio <radio> -> "<section> <ssid>"
+	for s in $(wifi_iface_sections); do
+		[ "$(uci -q get wireless."$s".device 2>/dev/null)" = "$1" ] || continue
+		m=$(uci -q get wireless."$s".mode 2>/dev/null); [ -z "$m" ] && m=ap
+		[ "$m" = "ap" ] || continue
+		printf '%s %s\n' "$s" "$(uci -q get wireless."$s".ssid 2>/dev/null)"
+	done
+}
+
+ap_ssid_on_radio() {
+	ss=""
+	for s in $(wifi_iface_sections); do
+		[ "$(uci -q get wireless."$s".device 2>/dev/null)" = "$1" ] || continue
+		m=$(uci -q get wireless."$s".mode 2>/dev/null); [ -z "$m" ] && m=ap
+		[ "$m" = "ap" ] || continue
+		cur=$(uci -q get wireless."$s".ssid 2>/dev/null)
+		[ "$cur" = "RA-5G" ] && { printf '%s' "$cur"; return 0; }
+		[ -z "$ss" ] && ss="$cur"
+	done
+	printf '%s' "$ss"
+}
+
+ap_radio_main() { # radio broadcasting RA-5G (fallback: 5G radio with AP, then any AP radio)
+	for s in $(wifi_iface_sections); do
+		m=$(uci -q get wireless."$s".mode 2>/dev/null); [ -z "$m" ] && m=ap
+		[ "$m" = "ap" ] || continue
+		if [ "$(uci -q get wireless."$s".ssid 2>/dev/null)" = "RA-5G" ]; then
+			uci -q get wireless."$s".device 2>/dev/null; return 0
+		fi
+	done
+	for r in $(wifi_radios); do
+		if [ "$(radio_band "$r")" = "5g" ] && [ -n "$(ap_sec_on_radio "$r")" ]; then
+			printf '%s' "$r"; return 0
+		fi
+	done
+	for r in $(wifi_radios); do
+		if [ -n "$(ap_sec_on_radio "$r")" ]; then printf '%s' "$r"; return 0; fi
+	done
+}
+
+iw_iface_by_radio_type() { # <radio> <AP|managed>
+	phy="phy${1#radio}"
+	iw dev 2>/dev/null | awk -v p="$phy" -v t="$2" '
+		/^phy#/ { cur="phy" substr($0,5) }
+		/^[[:space:]]*Interface / { n=$2 }
+		/^[[:space:]]*type / { if (cur==p && $2==t) print n }
+	' | head -n 1
+}
+
+ap_ifname() { iw_iface_by_radio_type "$1" AP; }
+sta_ifname() { iw_iface_by_radio_type "$1" managed; }
+
+freq_to_channel() {
+	f="$1"
+	if [ "$f" -ge 5000 ] 2>/dev/null; then
+		echo $(( (f - 5000) / 5 ))
+	elif [ "$f" -ge 2400 ] 2>/dev/null; then
+		echo $(( (f - 2407) / 5 ))
+	fi
+}
+
+signal_pct() { # signal_pct <-48> -> 0..100
+	s="$1"
+	case "$s" in ''|*[!0-9-]*) echo 0; return 0 ;; esac
+	p=$(( (s + 100) * 2 ))
+	[ "$p" -lt 0 ] && p=0
+	[ "$p" -gt 100 ] && p=100
+	echo "$p"
+}
+
+# scan_radio <radio> -> TSV: ssid bssid band(2.4g|5g) channel signal encryption radio quality
+scan_radio() {
+	r="$1"
+	ifn=$(ap_ifname "$r")
+	[ -z "$ifn" ] && ifn=$(sta_ifname "$r")
+	[ -z "$ifn" ] && return 0
+	iwinfo "$ifn" scan 2>/dev/null | awk -v band="$(radio_band "$r")" -v radio="$r" '
+		function flush() {
+			if (bssid != "" && ssid != "") {
+				b2 = band
+				if (b2 == "") { if ((freq + 0) >= 5000 || (ch + 0) > 14) b2 = "5g"; else b2 = "2.4g"; }
+				if (ch == "" || ch == "0") {
+					if ((freq + 0) >= 5000) ch = int(((freq + 0) - 5000) / 5)
+					else if ((freq + 0) >= 2400) ch = int(((freq + 0) - 2407) / 5)
+					else ch = "0"
+				}
+				gsub(/[\t\r\n]/, " ", ssid); gsub(/[\t\r\n]/, " ", enc)
+				if (enc == "") enc = "none"
+				printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", ssid, bssid, b2, ch, (sig == "" ? "-99" : sig), enc, radio, (qual == "" ? "0" : qual)
+			}
+			bssid = ""; ssid = ""; ch = ""; sig = ""; enc = ""; freq = ""; qual = ""
+		}
+		/^Cell [0-9]+ - Address:/ {
+			flush(); bssid = $5; next
+		}
+		/ESSID:/ {
+			line = $0; sub(/^[^"]*"/, "", line); sub(/"[^"]*$/, "", line); ssid = line; next
+		}
+		/Channel:/ {
+			if (match($0, /Channel: *[0-9]+/)) { c = substr($0, RSTART, RLENGTH); sub(/Channel: */, "", c); ch = c }
+			if (match($0, /Frequency: *[0-9.]+/)) { f = substr($0, RSTART, RLENGTH); sub(/Frequency: */, "", f); freq = f }
+			next
+		}
+		/Frequency:/ {
+			if (freq == "") {
+				if (match($0, /[0-9]+\.[0-9]+ *GHz/)) { f = substr($0, RSTART, RLENGTH); sub(/ *GHz/, "", f); freq = f * 1000 }
+				else if (match($0, /[0-9]+ *MHz/)) { f = substr($0, RSTART, RLENGTH); sub(/ *MHz/, "", f); freq = f }
+			}
+			next
+		}
+		/Signal:/ {
+			if (match($0, /-?[0-9]+ *dBm/)) { s = substr($0, RSTART, RLENGTH); sub(/ *dBm/, "", s); sig = s }
+			if (match($0, /Quality: *[0-9]+\/[0-9]+/)) { q = substr($0, RSTART, RLENGTH); sub(/Quality: */, "", q); qual = q }
+			next
+		}
+		/Encryption:/ {
+			line = $0; sub(/^ *Encryption: */, "", line); enc = line; next
+		}
+		END { flush() }
+	'
+}
+
+wifi_scan_fresh() {
+	out=""
+	for r in $(wifi_radios); do
+		[ "$(uci -q get wireless."$r".disabled 2>/dev/null)" = "1" ] && continue
+		lines=$(scan_radio "$r")
+		[ -n "$lines" ] && out="$out$lines
+"
+	done
+	printf '%s' "$out" | awk -F'\t' 'NF>=8' | sort -t "$TAB" -k5,5nr | awk -F'\t' '!seen[$1"|"$3]++'
+}
+
+wifi_scan_cached() { # wifi_scan_cached [max_age_sec]
+	now=$(date +%s); max="${1:-20}"
+	if [ -f "$SCAN_CACHE" ] && [ -f "$SCAN_TS" ]; then
+		ts=$(cat "$SCAN_TS" 2>/dev/null)
+		if [ -n "$ts" ] && [ $((now - ts)) -lt "$max" ]; then cat "$SCAN_CACHE"; return 0; fi
+	fi
+	wifi_scan_fresh > "$SCAN_CACHE.tmp" 2>/dev/null
+	mv "$SCAN_CACHE.tmp" "$SCAN_CACHE" 2>/dev/null
+	date +%s > "$SCAN_TS" 2>/dev/null
+	cat "$SCAN_CACHE" 2>/dev/null
+}
+
+pick_scan_line() { # pick_scan_line <tsv> <ssid> <band:auto|2.4g|5g>
+	printf '%s\n' "$1" | awk -F'\t' -v s="$2" -v b="$3" '
+		$1 == s {
+			if ($3 == "2.4g" && best24 == "") best24 = $0
+			if ($3 == "5g" && best5 == "") best5 = $0
+		}
+		END {
+			if (b == "2.4g") { if (best24 != "") print best24 }
+			else if (b == "5g") { if (best5 != "") print best5 }
+			else { if (best24 != "") print best24; else if (best5 != "") print best5 }
+		}'
+}
+
+# portal_probe_wwan -> echoes "<portal 0|1> <internet 0|1>"
+# Probes through the wwan uplink (host route via wwan gateway) so that an active
+# wired uplink cannot mask a captive portal on the Wi-Fi upstream.
+portal_probe_wwan() {
+	dev=$(iface_dev "$STA_IFACE")
+	gw=$(route_via_for_dev "$dev")
+	if [ -z "$dev" ] || [ -z "$gw" ]; then
+		echo "0 0"; return 0
+	fi
+	p_host="connectivitycheck.gstatic.com"
+	p_ip=$(nslookup "$p_host" 2>/dev/null | awk '/^Name:/{f=1;next} f && /^Address/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/){print $i; exit}}')
+	tmpb="$TMP/beryl-switch-portal-body.$$"
+	route_added=0
+	if [ -n "$p_ip" ]; then
+		ip route add "$p_ip/32" via "$gw" dev "$dev" 2>/dev/null && route_added=1
+		hdr=$(wget -S -O "$tmpb" -t 1 -T 5 "http://$p_ip/generate_204" 2>&1 >/dev/null)
+	else
+		hdr=$(wget -S -O "$tmpb" -t 1 -T 5 "http://$p_host/generate_204" 2>&1 >/dev/null)
+	fi
+	[ "$route_added" = "1" ] && ip route del "$p_ip/32" via "$gw" dev "$dev" 2>/dev/null
+	code=$(printf '%s\n' "$hdr" | sed -n 's/^ *HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | tail -n 1)
+	loc=$(printf '%s\n' "$hdr" | grep -ci '^ *[Ll]ocation:')
+	size=$(wc -c < "$tmpb" 2>/dev/null | tr -d ' ')
+	rm -f "$tmpb" 2>/dev/null
+	portal=0; internet=0
+	case "$code" in
+		204) internet=1 ;;
+		30[0-9]) portal=1 ;;
+		200)
+			if [ "${loc:-0}" -gt 0 ]; then portal=1
+			elif [ "${size:-0}" -gt 0 ]; then portal=1
+			else internet=1; fi ;;
+		404) internet=1 ;;
+		*) : ;;
+	esac
+	echo "$portal $internet"
+}
+
+portal_state() { # echoes "<portal> <internet>" (cached 20s)
+	now=$(date +%s)
+	if [ -f "$PORTAL_CACHE" ]; then
+		set -- $(cat "$PORTAL_CACHE" 2>/dev/null)
+		if [ -n "${3:-}" ] && [ $((now - ${3:-0})) -lt 20 ]; then
+			printf '%s %s' "$1" "$2"; return 0
+		fi
+	fi
+	set -- $(portal_probe_wwan)
+	printf '%s %s %s' "$1" "$2" "$now" > "$PORTAL_CACHE" 2>/dev/null
+	printf '%s %s' "$1" "$2"
+}
+
+ap_ok_check() { # ap_ok_check <radio> <expected_ssid>
+	r="$1"; want="$2"
+	[ -z "$r" ] && return 1
+	ifn=$(ap_ifname "$r")
+	[ -z "$ifn" ] && return 1
+	info=$(iwinfo "$ifn" info 2>/dev/null)
+	ess=$(printf '%s\n' "$info" | sed -n 's/^[^"]*ESSID: *"\([^"]*\)".*/\1/p' | head -n 1)
+	[ -z "$ess" ] && return 1
+	[ -n "$want" ] && [ "$ess" != "$want" ] && return 1
+	return 0
+}
+
+backup_wireless() { # backup_wireless <tag>
+	mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR" 2>/dev/null
+	cp "$WIRELESS_CONF" "$BACKUP_DIR/wireless.$1-$(date +%Y%m%d-%H%M%S)" 2>/dev/null
+	[ -f "$BACKUP_DIR/wireless.orig" ] || cp "$WIRELESS_CONF" "$BACKUP_DIR/wireless.orig" 2>/dev/null
+	return 0
+}
+
+wifi_reload() {
+	if command -v wifi >/dev/null 2>&1; then
+		wifi reload >/dev/null 2>&1
+	else
+		ubus call network.wireless reload >/dev/null 2>&1
+	fi
+	sleep 1
+}
+
+# wifi_relay_compute: fills W_* globals describing the Wi-Fi relay state
+wifi_relay_compute() {
+	W_CONFIGURED=0; W_CONNECTED=0; W_SSID=""; W_BSSID=""; W_BAND=""; W_CHANNEL=""; W_SIGNAL=""; W_SIGNAL_PCT=0
+	W_IP=""; W_GW=""; W_LAT=""; W_DEV=""; W_RADIO=""; W_AP_RADIO=""; W_SAME=0; W_AP_OK=0; W_AP_SSID=""
+	W_PORTAL=0; W_INTERNET=0; W_ONLINE=0; W_PORTAL_MSG=""; W_WARN=""; W_SAVED_SSID=""; W_SAVED_BAND=""
+	W_ERR_CODE=""; W_ERR_MSG=""; W_UPTIME=0
+	W_AP_RADIO=$(ap_radio_main)
+	W_AP_SSID=$(ap_ssid_on_radio "$W_AP_RADIO")
+	if [ -n "$W_AP_RADIO" ]; then ap_ok_check "$W_AP_RADIO" "$W_AP_SSID" && W_AP_OK=1; fi
+	if [ "$(uci -q get wireless."$STA_SEC" 2>/dev/null)" = "wifi-iface" ] && [ "$(uci -q get wireless."$STA_SEC".disabled 2>/dev/null)" != "1" ]; then
+		W_CONFIGURED=1
+	fi
+	W_SAVED_SSID=$(uci -q get wireless."$STA_SEC".ssid 2>/dev/null)
+	W_RADIO=$(cfg_get sta_radio "")
+	[ -z "$W_RADIO" ] && W_RADIO=$(uci -q get wireless."$STA_SEC".device 2>/dev/null)
+	W_ERR_CODE=$(cfg_get last_error_code "")
+	W_ERR_MSG=$(cfg_get last_error_msg "")
+	if iface_up "$STA_IFACE"; then
+		ip=$(iface_ipv4 "$STA_IFACE")
+		if [ -n "$ip" ]; then
+			W_CONNECTED=1
+			W_IP="$ip"
+			W_DEV=$(iface_dev "$STA_IFACE")
+			W_GW=$(route_via_for_dev "$W_DEV")
+			W_LAT=$(ping_ms "$W_GW")
+			W_UPTIME=$(ubus call network.interface."$STA_IFACE" status 2>/dev/null | jsonfilter -e '@.uptime' 2>/dev/null)
+			sif=$(sta_ifname "$W_RADIO"); [ -z "$sif" ] && sif="$W_DEV"
+			lnk=$(iw dev "$sif" link 2>/dev/null)
+			case "$lnk" in
+				*"Connected to"*)
+					W_BSSID=$(printf '%s\n' "$lnk" | sed -n 's/^Connected to \([0-9a-fA-F:]*\).*/\1/p' | head -n 1)
+					W_SSID=$(printf '%s\n' "$lnk" | sed -n 's/^[[:space:]]*SSID: //p' | head -n 1)
+					freq=$(printf '%s\n' "$lnk" | sed -n 's/^[[:space:]]*freq: \([0-9][0-9]*\).*/\1/p' | head -n 1)
+					sig=$(printf '%s\n' "$lnk" | sed -n 's/^[[:space:]]*signal: \(-\{0,1\}[0-9][0-9]*\).*/\1/p' | head -n 1)
+					if [ -n "$freq" ]; then
+						W_CHANNEL=$(freq_to_channel "$freq")
+						if [ "$freq" -ge 5000 ] 2>/dev/null; then W_BAND="5G"; else W_BAND="2.4G"; fi
+					fi
+					[ -n "$sig" ] && W_SIGNAL="$sig"
+					;;
+			esac
+			[ -z "$W_SSID" ] && W_SSID="$W_SAVED_SSID"
+			if [ -z "$W_SIGNAL" ] && [ -n "$sif" ]; then
+				W_SIGNAL=$(iwinfo "$sif" info 2>/dev/null | sed -n 's/.*Signal: *\(-\{0,1\}[0-9][0-9]*\) dBm.*/\1/p' | head -n 1)
+			fi
+			[ -n "$W_SIGNAL" ] && W_SIGNAL_PCT=$(signal_pct "$W_SIGNAL")
+			if [ -z "$W_BAND" ] && [ -n "$W_RADIO" ]; then
+				if [ "$(radio_band "$W_RADIO")" = "2.4g" ]; then W_BAND="2.4G"; else W_BAND="5G"; fi
+			fi
+			set -- $(portal_state)
+			W_PORTAL="${1:-0}"; W_INTERNET="${2:-0}"
+			if [ "$W_PORTAL" = "1" ]; then
+				W_PORTAL_MSG="需要网页认证，连上 RA-5G 后用浏览器打开任意网页登录"
+			elif [ "$W_INTERNET" != "1" ]; then
+				W_PORTAL_MSG="已连接上游 Wi-Fi，但无法访问外网（上游无网络或 DNS 异常）"
+			fi
+			if [ "$W_PORTAL" != "1" ] && [ "$W_INTERNET" = "1" ]; then W_ONLINE=1; fi
+		fi
+	fi
+	if [ -n "$W_AP_RADIO" ] && [ -n "$W_RADIO" ] && [ "$W_AP_RADIO" = "$W_RADIO" ]; then
+		W_SAME=1
+		if [ "$W_CONNECTED" = "1" ]; then
+			W_WARN="上游使用 5G 且与 RA-5G 同在 ${W_AP_RADIO}（同频段 STA+AP 共存）：RA-5G 已跟随上游信道 ${W_CHANNEL:-?}，速度可能下降；建议改连该网络的 2.4G 频段（上游连 2.4G、广播用 5G）。"
+			case "$W_CHANNEL" in
+				52|56|60|64|100|104|108|112|116|120|124|128|132|136|140|144)
+					W_WARN="$W_WARN 上游为 DFS 信道，RA-5G 可能需等待雷达检测（约 60 秒）。" ;;
+			esac
+		fi
+	fi
+	if [ "$W_AP_OK" != "1" ] && [ -n "$W_AP_RADIO" ]; then
+		W_WARN="RA-5G 当前未广播（AP 接口异常），请检查 Beryl 7 无线状态或执行「断开中转」恢复。"
+	fi
+	if [ "$W_CONFIGURED" = "1" ]; then
+		W_SAVED_BAND=$(uci -q get wireless."$STA_SEC".band 2>/dev/null)
+	fi
+}
+
+wifi_relay_json() {
+	printf '{"configured":%s,"connected":%s,"iface":"%s","device":"%s","ssid":"%s","bssid":"%s","band":"%s","channel":%s,"signal":%s,"signal_pct":%s,"ip":"%s","gateway":"%s","latency_ms":"%s","uptime":%s,"radio":"%s","ap_radio":"%s","same_band":%s,"dual_band_warn":"%s","ap_ok":%s,"ap_ssid":"%s","portal":%s,"internet":%s,"portal_message":"%s","last_error_code":"%s","last_error_msg":"%s","saved_ssid":"%s"}' \
+		"$( [ "$W_CONFIGURED" = "1" ] && echo true || echo false )" "$( [ "$W_CONNECTED" = "1" ] && echo true || echo false )" "$STA_IFACE" "$(json_esc "$W_DEV")" "$(json_esc "$W_SSID")" "$(json_esc "$W_BSSID")" "$(json_esc "$W_BAND")" \
+		"$(jnum "$W_CHANNEL")" "$(jnum "$W_SIGNAL")" "$(jnum "$W_SIGNAL_PCT")" "$(json_esc "$W_IP")" "$(json_esc "$W_GW")" "$(json_esc "$W_LAT")" \
+		"$(jnum "$W_UPTIME")" "$(json_esc "$W_RADIO")" "$(json_esc "$W_AP_RADIO")" \
+		"$( [ "$W_SAME" = "1" ] && echo true || echo false )" "$(json_esc "$W_WARN")" \
+		"$( [ "$W_AP_OK" = "1" ] && echo true || echo false )" "$(json_esc "$W_AP_SSID")" \
+		"$( [ "$W_PORTAL" = "1" ] && echo true || echo false )" "$( [ "$W_INTERNET" = "1" ] && echo true || echo false )" \
+		"$(json_esc "$W_PORTAL_MSG")" "$(json_esc "$W_ERR_CODE")" "$(json_esc "$W_ERR_MSG")" "$(json_esc "$W_SAVED_SSID")"
+}
+
+defs_json() {
+	printf '['
+	first=1
+	for s in $(uci show network 2>/dev/null | sed -n 's/^network\.\([^.=]*\)=interface$/\1/p'); do
+		proto=$(uci -q get network."$s".proto 2>/dev/null)
+		dev=$(uci -q get network."$s".device 2>/dev/null)
+		[ -z "$dev" ] && dev=$(uci -q get network."$s".ifname 2>/dev/null)
+		met=$(uci -q get network."$s".metric 2>/dev/null)
+		[ "$first" = "1" ] || printf ','
+		printf '{"name":"%s","proto":"%s","device":"%s","metric":"%s"}' "$(json_esc "$s")" "$(json_esc "$proto")" "$(json_esc "$dev")" "$(json_esc "$met")"
+		first=0
+	done
+	printf ']'
+}
+
+list_json() { # list_json <dir> [skip_colon]
+	printf '['
+	first=1
+	for n in $(ls "$1" 2>/dev/null); do
+		if [ "${2:-}" = "skip_colon" ]; then
+			case "$n" in *:*) continue ;; esac
+		fi
+		[ "$first" = "1" ] || printf ','
+		printf '"%s"' "$(json_esc "$n")"
+		first=0
+	done
+	printf ']'
+}
+
+saved_count() {
+	n=0
+	for s in $(upstream_sections); do n=$((n + 1)); done
+	echo "$n"
+}
+
+# ---------- actions: status / switch / restore / mode / order ----------
+
+action_status() {
+	now=$(date +%s)
+	ensure_switch_cfg
+	wifi_relay_compute
+	best=$(best_default)
+	bdev=$(printf '%s' "$best" | awk '{print $2}')
+	active_id=""
+	srcs=""
+	n=0
+	if [ -f "$SOURCES_CONF" ]; then
+		while IFS='|' read -r id label iface devhint defmet; do
+			case "$id" in ''|'#'*) continue ;; esac
+			up=false; if iface_up "$iface"; then up=true; fi
+			dev=$(iface_dev "$iface"); [ -z "$dev" ] && dev="$devhint"
+			ip4=$(iface_ipv4 "$iface")
+			met=$(iface_metric "$iface" "$defmet")
+			via=""
+			if [ -n "$dev" ]; then via=$(route_via_for_dev "$dev"); fi
+			lat=$(ping_ms "$via")
+			online=$up; portal=false; ssid=""; signal=""; note=""
+			if [ "$id" = "wwan" ]; then
+				label="Wi-Fi 中转"
+				if [ "$W_CONNECTED" = "1" ]; then up=true; else up=false; fi
+				dev="$W_DEV"; [ -z "$dev" ] && dev=$(iface_dev "$iface")
+				ip4="$W_IP"
+				via="$W_GW"
+				[ -n "$W_LAT" ] && lat="$W_LAT"
+				ssid="$W_SSID"; signal="$W_SIGNAL"
+				if [ "$W_PORTAL" = "1" ]; then portal=true; fi
+				if [ "$W_ONLINE" = "1" ]; then online=true; else online=false; fi
+				if [ "$W_CONNECTED" = "1" ] && [ "$W_INTERNET" != "1" ]; then note="$W_PORTAL_MSG"; fi
+				if [ "$W_CONNECTED" != "1" ] && [ -n "$W_ERR_MSG" ]; then note="$W_ERR_MSG"; fi
+			fi
+			act=false
+			if [ "$up" = "true" ] && [ -n "$bdev" ] && [ "$dev" = "$bdev" ]; then act=true; active_id="$id"; fi
+			[ "$n" -gt 0 ] && srcs="$srcs,"
+			srcs="$srcs{\"id\":\"$(json_esc "$id")\",\"label\":\"$(json_esc "$label")\",\"iface\":\"$(json_esc "$iface")\",\"device\":\"$(json_esc "$dev")\",\"up\":$up,\"online\":$online,\"ip\":\"$(json_esc "$ip4")\",\"gateway\":\"$(json_esc "$via")\",\"metric\":$(printf '%s' "$met" | grep -E '^[0-9]+$' || echo 0),\"latency_ms\":\"$(json_esc "$lat")\",\"active\":$act,\"ssid\":\"$(json_esc "$ssid")\",\"signal\":\"$(json_esc "$signal")\",\"portal\":$portal,\"note\":\"$(json_esc "$note")\"}"
+			n=$((n + 1))
+		done < "$SOURCES_CONF"
+	fi
+
+	eg=""
+	if [ "$active_id" = "wwan" ] && [ "$W_PORTAL" = "1" ]; then
+		eg=""
+	else
+		eg=$(egress_probe)
+	fi
+	rg=$(route_get); cur_dev=$(printf '%s' "$rg" | awk '{print $1}'); cur_src=$(printf '%s' "$rg" | awk '{print $2}')
+	active_label=""
+	if [ -n "$active_id" ]; then
+		active_label=$(label_of_source "$active_id")
+		[ "$active_id" = "wwan" ] && active_label="Wi-Fi 中转"
+	fi
+	lan=false; if client_in_lan; then lan=true; fi
+	hn=$(uci -q get system.@system[0].hostname 2>/dev/null); [ -z "$hn" ] && hn=$(cat /proc/sys/kernel/hostname 2>/dev/null)
+	ord=$(order_ids)
+	mode=$(cfg_get mode auto)
+	defs_j=$(defs_json)
+	hw_j=$(list_json /sys/class/net)
+	usb_j=$(list_json /sys/bus/usb/devices skip_colon)
+	respond "200 OK" "{\"ok\":true,\"client_in_lan\":$lan,\"client_ip\":\"$(json_esc "${REMOTE_ADDR:-}")\",\"ts\":$now,\"hostname\":\"$(json_esc "$hn")\",\"active\":\"$(json_esc "$active_id")\",\"active_label\":\"$(json_esc "$active_label")\",\"current_dev\":\"$(json_esc "$cur_dev")\",\"current_src\":\"$(json_esc "$cur_src")\",\"egress\":\"$(json_esc "$eg")\",\"mode\":\"$(json_esc "$mode")\",\"order\":$(order_json "$ord"),\"order_str\":\"$(json_esc "$ord")\",\"saved_count\":$(saved_count),\"sources\":[$srcs],\"wifi\":$(wifi_relay_json),\"defs\":$defs_j,\"hw\":$hw_j,\"usb\":$usb_j,\"default_routes\":$(default_routes_json)}"
+}
+
+snapshot_metrics() { # writes "<iface> <metric-or-dash>" lines to stdout
+	[ -f "$SOURCES_CONF" ] || return 0
+	while IFS='|' read -r id label iface devhint defmet; do
+		case "$id" in ''|'#'*) continue ;; esac
+		iface_exists "$iface" || continue
+		m=$(uci -q get network."$iface".metric 2>/dev/null)
+		if [ -z "$m" ]; then printf '%s -\n' "$iface"; else printf '%s %s\n' "$iface" "$m"; fi
+	done < "$SOURCES_CONF"
+}
+
+restore_metrics() { # restore_metrics <meta-file>
+	meta="$1"
+	[ -f "$meta" ] || return 1
+	changed=0
+	while read -r tag iface m; do
+		[ "$tag" = "iface_metric" ] || continue
+		[ -n "$iface" ] || continue
+		cur=$(uci -q get network."$iface".metric 2>/dev/null)
+		if [ "$m" = "-" ]; then
+			[ -n "$cur" ] && { uci -q delete network."$iface".metric; changed=1; }
+		else
+			[ "$cur" != "$m" ] && { uci -q set network."$iface".metric="$m"; changed=1; }
+		fi
+	done < "$meta"
+	[ "$changed" = "1" ] && uci -q commit network
+	return 0
+}
+
+wait_route_dev() { # wait_route_dev <dev> <seconds>
+	want="$1"; max="$2"; i=0
+	[ -z "$want" ] && return 1
+	while [ "$i" -lt "$max" ]; do
+		cur=$(best_default | awk '{print $2}')
+		[ -n "$want" ] && [ "$cur" = "$want" ] && return 0
+		sleep 1; i=$((i + 1))
+	done
+	return 1
+}
+
+action_switch() {
+	ensure_switch_cfg
+	target=$(jget target "$BODY")
+	[ -f "$SOURCES_CONF" ] || { respond "500 Internal Server Error" '{"ok":false,"error":"no_sources","message":"缺少 sources.conf"}'; return; }
+	line=$(awk -F'|' -v id="$target" '$1==id{print; exit}' "$SOURCES_CONF")
+	[ -z "$line" ] && { respond "400 Bad Request" '{"ok":false,"error":"invalid_target","message":"未知的来源"}'; return; }
+	tlabel=$(printf '%s' "$line" | cut -d'|' -f2)
+	tiface=$(printf '%s' "$line" | cut -d'|' -f3)
+	if [ "$target" = "wwan" ]; then
+		wifi_relay_compute
+		if [ "$W_CONNECTED" != "1" ]; then
+			respond "200 OK" "{\"ok\":false,\"error\":\"target_down\",\"message\":\"$(json_esc "Wi-Fi 中转未连接上游，未做任何修改")\"}"
+			return
+		fi
+		if [ "$W_PORTAL" = "1" ]; then
+			respond "200 OK" "{\"ok\":false,\"error\":\"portal\",\"message\":\"$(json_esc "上游需要网页认证，连上 RA-5G 后用浏览器打开任意网页登录后再切换")\"}"
+			return
+		fi
+	fi
+	tdev=$(iface_dev "$tiface")
+	if ! iface_up "$tiface" || [ -z "$tdev" ]; then
+		respond "200 OK" "{\"ok\":false,\"error\":\"target_down\",\"message\":\"$(json_esc "$tlabel 当前离线（接口未启动或未插线），未做任何修改")\"}"
+		return
+	fi
+	cur_best=$(best_default); cur_dev=$(printf '%s' "$cur_best" | awk '{print $2}')
+	if [ "$cur_dev" = "$tdev" ]; then
+		respond "200 OK" "{\"ok\":true,\"noop\":true,\"target\":\"$(json_esc "$target")\",\"message\":\"$(json_esc "$tlabel 已经是当前生效来源")\"}"
+		return
+	fi
+
+	now=$(date +%s)
+	mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR" 2>/dev/null
+	meta="$BACKUP_DIR/latest.meta"
+	before_mode=$(cfg_get mode auto); before_order=$(order_ids)
+	{
+		printf 'ts=%s\n' "$now"
+		printf 'target=%s\n' "$target"
+		printf 'before_dev=%s\n' "$cur_dev"
+		printf 'before_src=%s\n' "$(route_get | awk '{print $2}')"
+		printf 'before_egress=%s\n' "$(egress_probe)"
+		printf 'before_mode=%s\n' "$before_mode"
+		printf 'before_order=%s\n' "$(printf '%s' "$before_order" | tr ' ' ',')"
+		snapshot_metrics | sed 's/^/iface_metric /'
+	} > "$meta"
+	cp "$NETWORK_CONF" "$BACKUP_DIR/latest.network" 2>/dev/null
+	cp "$NETWORK_CONF" "$BACKUP_DIR/network.$now" 2>/dev/null
+	before_src=$(route_get | awk '{print $2}')
+	before_eg=$(awk -F= '$1=="before_egress"{print $2}' "$meta")
+
+	# Re-order metrics: target becomes 10, the other interfaces follow in their previous order (20, 30, ...).
+	otmp=$TMP/beryl-switch-order.$$
+	: > "$otmp"
+	while IFS='|' read -r id label iface devhint defmet; do
+		case "$id" in ''|'#'*) continue ;; esac
+		iface_exists "$iface" || continue
+		[ "$iface" = "$tiface" ] && continue
+		printf '%s %s\n' "$(iface_metric "$iface" "$defmet")" "$iface" >> "$otmp"
+	done < "$SOURCES_CONF"
+	order=$(sort -n "$otmp" | awk '{print $2}')
+	rm -f "$otmp"
+	uci -q set network."$tiface".metric=10
+	m=20
+	for o in $order; do
+		uci -q set network."$o".metric="$m"
+		m=$((m + 10))
+	done
+	uci -q commit network
+
+	if ! wait_route_dev "$tdev" 15; then
+		restore_metrics "$meta"
+		wait_route_dev "$cur_dev" 10
+		respond "200 OK" "{\"ok\":false,\"error\":\"route_not_switched\",\"restored\":true,\"message\":\"$(json_esc "metric 已写入但默认路由未切到 ${tdev}，已自动恢复原配置")\",\"target\":\"$(json_esc "$target")\",\"routes\":$(default_routes_json)}"
+		return
+	fi
+	sleep 1
+	after_eg=$(egress_probe force)
+	rg=$(route_get); after_dev=$(printf '%s' "$rg" | awk '{print $1}'); after_src=$(printf '%s' "$rg" | awk '{print $2}')
+	uplink_changed=false; [ "$after_dev" != "$cur_dev" ] && uplink_changed=true
+	eg_changed=null
+	if [ -n "$before_eg" ] && [ -n "$after_eg" ]; then
+		if [ "$before_eg" != "$after_eg" ]; then eg_changed=true; else eg_changed=false; fi
+	fi
+	verified=false
+	[ "$uplink_changed" = "true" ] && [ "$after_dev" = "$tdev" ] && verified=true
+	if [ "$verified" = "true" ]; then
+		uci -q set beryl_switch.settings.mode=manual
+		uci -q commit beryl_switch
+		msg="已切换到 ${tlabel}：默认路由 $cur_dev → ${after_dev}，源地址 $before_src → ${after_src}，出口 IP $before_eg → $after_eg"
+		respond "200 OK" "{\"ok\":true,\"target\":\"$(json_esc "$target")\",\"label\":\"$(json_esc "$tlabel")\",\"mode\":\"manual\",\"before\":{\"dev\":\"$(json_esc "$cur_dev")\",\"src\":\"$(json_esc "$before_src")\",\"egress\":\"$(json_esc "$before_eg")\"},\"after\":{\"dev\":\"$(json_esc "$after_dev")\",\"src\":\"$(json_esc "$after_src")\",\"egress\":\"$(json_esc "$after_eg")\"},\"uplink_changed\":$uplink_changed,\"egress_changed\":$eg_changed,\"verified\":true,\"restored\":false,\"message\":\"$(json_esc "$msg")\",\"routes\":$(default_routes_json)}"
+	else
+		restore_metrics "$meta"
+		wait_route_dev "$cur_dev" 10
+		respond "200 OK" "{\"ok\":false,\"error\":\"verify_failed\",\"restored\":true,\"message\":\"$(json_esc "切换后校验未通过，已自动恢复原配置")\",\"target\":\"$(json_esc "$target")\",\"routes\":$(default_routes_json)}"
+	fi
+}
+
+action_restore() {
+	ensure_switch_cfg
+	meta="$BACKUP_DIR/latest.meta"
+	[ -f "$meta" ] || { respond "200 OK" '{"ok":false,"error":"no_backup","message":"没有可恢复的备份"}'; return; }
+	bdev=$(awk -F= '$1=="before_dev"{print $2}' "$meta")
+	bmode=$(awk -F= '$1=="before_mode"{print $2}' "$meta")
+	border=$(awk -F= '$1=="before_order"{print $2}' "$meta")
+	restore_metrics "$meta"
+	if [ -n "$bmode" ]; then uci -q set beryl_switch.settings.mode="$bmode"; fi
+	if [ -n "$border" ]; then uci -q set beryl_switch.settings.order="$border"; fi
+	uci -q commit beryl_switch
+	wait_route_dev "$bdev" 10
+	rg=$(route_get); cur_dev=$(printf '%s' "$rg" | awk '{print $1}'); cur_src=$(printf '%s' "$rg" | awk '{print $2}')
+	eg=$(egress_probe force)
+	ok=false; [ -n "$bdev" ] && [ "$cur_dev" = "$bdev" ] && ok=true
+	respond "200 OK" "{\"ok\":$ok,\"restored_to\":\"$(json_esc "$bdev")\",\"current\":{\"dev\":\"$(json_esc "$cur_dev")\",\"src\":\"$(json_esc "$cur_src")\",\"egress\":\"$(json_esc "$eg")\"},\"routes\":$(default_routes_json),\"message\":\"$(json_esc "已恢复上一状态：默认路由 ${cur_dev}，出口 IP $eg")\"}"
+}
+
+action_mode() {
+	ensure_switch_cfg
+	mode=$(jget mode "$BODY")
+	case "$mode" in auto|manual) ;; *) respond "400 Bad Request" '{"ok":false,"error":"invalid_mode","message":"mode 只能是 auto 或 manual"}'; return ;; esac
+	uci -q set beryl_switch.settings.mode="$mode"
+	uci -q commit beryl_switch
+	ord=$(order_ids)
+	if [ "$mode" = "auto" ]; then
+		apply_order_metrics "$ord"
+		exp=$(expected_auto_source "$ord")
+		edev=$(printf '%s' "$exp" | awk '{print $2}')
+		verified=false
+		if [ -n "$edev" ]; then
+			wait_route_dev "$edev" 10 && verified=true
+			msg="已切换为自动模式：$ord；当前默认路由 $(best_default | awk '{print $2}')"
+		else
+			msg="已切换为自动模式（$ord），但当前没有可用上行"
+		fi
+		respond "200 OK" "{\"ok\":true,\"mode\":\"auto\",\"order\":$(order_json "$ord"),\"order_str\":\"$(json_esc "$ord")\",\"verified\":$verified,\"message\":\"$(json_esc "$msg")\",\"routes\":$(default_routes_json)}"
+	else
+		respond "200 OK" "{\"ok\":true,\"mode\":\"manual\",\"order\":$(order_json "$ord"),\"order_str\":\"$(json_esc "$ord")\",\"message\":\"$(json_esc "已切换为手动模式：保持当前优先级，不随插拔自动调整；点「设为优先」可手动切换。")\",\"routes\":$(default_routes_json)}"
+	fi
+}
+
+action_order() {
+	ensure_switch_cfg
+	raw=$(jget order "$BODY")
+	[ -z "$raw" ] && { respond "400 Bad Request" '{"ok":false,"error":"invalid_order","message":"缺少 order"}'; return; }
+	ord=""
+	for id in $(printf '%s' "$raw" | tr ',' ' '); do
+		grep -q "^$id|" "$SOURCES_CONF" 2>/dev/null || { respond "400 Bad Request" "{\"ok\":false,\"error\":\"invalid_order\",\"message\":\"未知的来源：$(json_esc "$id")\"}"; return; }
+		case " $ord " in *" $id "*) respond "400 Bad Request" '{"ok":false,"error":"duplicate_order","message":"顺序中有重复来源"}'; return ;; esac
+		ord="$ord $id"
+	done
+	for id in $(awk -F'|' '$1!~/^#/ && $1!=""{print $1}' "$SOURCES_CONF" 2>/dev/null); do
+		case " $ord " in *" $id "*) ;; *) ord="$ord $id" ;; esac
+	done
+	ord=$(printf '%s' "$ord" | sed 's/^ //')
+	uci -q set beryl_switch.settings.order="$(printf '%s' "$ord" | tr ' ' ',')"
+	uci -q commit beryl_switch
+	mode=$(cfg_get mode auto)
+	verified=null
+	if [ "$mode" = "auto" ]; then
+		apply_order_metrics "$ord"
+		exp=$(expected_auto_source "$ord"); edev=$(printf '%s' "$exp" | awk '{print $2}')
+		verified=false
+		[ -n "$edev" ] && wait_route_dev "$edev" 10 && verified=true
+	fi
+	respond "200 OK" "{\"ok\":true,\"order\":$(order_json "$ord"),\"order_str\":\"$(json_esc "$ord")\",\"mode\":\"$(json_esc "$mode")\",\"verified\":$verified,\"message\":\"$(json_esc "自动顺序已保存：$ord")\",\"routes\":$(default_routes_json)}"
+}
+
+# ---------- actions: Wi-Fi relay ----------
+
+action_wifi_scan() {
+	tsv=$(wifi_scan_fresh)
+	printf '%s\n' "$tsv" > "$SCAN_CACHE.tmp" 2>/dev/null && mv "$SCAN_CACHE.tmp" "$SCAN_CACHE" 2>/dev/null
+	date +%s > "$SCAN_TS" 2>/dev/null
+	ap_r=$(ap_radio_main)
+	aps=""; cnt=0
+	while IFS="$TAB" read -r ss bssid band ch sig enc radio qual; do
+		[ -z "$ss" ] && continue
+		[ -z "$bssid" ] && continue
+		enc_l=$(printf '%s' "$enc" | tr 'A-Z' 'a-z')
+		encrypted=true
+		case "$enc_l" in ''|none|open) encrypted=false ;; esac
+		if [ "$band" = "2.4g" ]; then band_label="2.4G"; else band_label="5G"; fi
+		same=false; [ "$radio" = "$ap_r" ] && same=true
+		pct=$(signal_pct "$sig")
+		[ "$cnt" -gt 0 ] && aps="$aps,"
+		aps="$aps{\"ssid\":\"$(json_esc "$ss")\",\"bssid\":\"$(json_esc "$bssid")\",\"band\":\"$band_label\",\"band_key\":\"$band\",\"channel\":$(jnum "$ch"),\"signal\":$(jnum "$sig"),\"signal_pct\":$pct,\"quality\":\"$(json_esc "$qual")\",\"encrypted\":$encrypted,\"encryption\":\"$(json_esc "$enc")\",\"radio\":\"$(json_esc "$radio")\",\"same_band\":$same}"
+		cnt=$((cnt + 1))
+	done <<EOF
+$tsv
+EOF
+	msg="发现 $cnt 个上游 Wi-Fi"
+	[ "$cnt" = "0" ] && msg="未扫描到 Wi-Fi（请确认 Beryl 7 无线已启用且在信号范围内）"
+	respond "200 OK" "{\"ok\":true,\"scanned_by\":\"beryl7\",\"ts\":$(date +%s),\"ap_radio\":\"$(json_esc "$ap_r")\",\"prefer_band\":\"2.4g\",\"count\":$cnt,\"aps\":[$aps],\"message\":\"$(json_esc "$msg")\"}"
+}
+
+# conn_err <code> <message>
+conn_err() { CONN_OK=0; CONN_ERR_CODE="$1"; CONN_ERR_MSG="$2"; }
+
+# wifi_connect_internal <ssid> <key> <band:auto|2.4g|5g> <remember:0|1>
+# fills CONN_OK / CONN_ERR_CODE / CONN_ERR_MSG / CONN_JSON
+wifi_connect_internal() {
+	c_ssid="$1"; c_key="$2"; c_band="$3"; c_remember="$4"
+	CONN_OK=0; CONN_ERR_CODE=""; CONN_ERR_MSG=""; CONN_JSON=""
+	ensure_switch_cfg
+	[ -z "$c_ssid" ] && { conn_err need_ssid "SSID 不能为空"; return 0; }
+	case "$c_ssid" in *'
+'*|*"$TAB"*) conn_err bad_ssid "SSID 含有不支持的字符"; return 0 ;; esac
+	case "$c_key" in *'
+'*|*"$TAB"*) conn_err bad_key "密码含有不支持的字符"; return 0 ;; esac
+	slen=$(printf '%s' "$c_ssid" | wc -c | tr -d ' ')
+	[ "$slen" -gt 32 ] && { conn_err bad_ssid "SSID 超过 32 字节"; return 0; }
+	case "$c_band" in auto|2.4g|5g) ;; *) c_band=auto ;; esac
+
+	# 1) resolve target BSS from Beryl 7's own scan
+	scan_tsv=$(wifi_scan_cached 15)
+	line=$(pick_scan_line "$scan_tsv" "$c_ssid" "$c_band")
+	if [ -z "$line" ]; then
+		scan_tsv=$(wifi_scan_fresh)
+		printf '%s\n' "$scan_tsv" > "$SCAN_CACHE.tmp" 2>/dev/null && mv "$SCAN_CACHE.tmp" "$SCAN_CACHE" 2>/dev/null
+		date +%s > "$SCAN_TS" 2>/dev/null
+		line=$(pick_scan_line "$scan_tsv" "$c_ssid" "$c_band")
+	fi
+	if [ -z "$line" ]; then
+		# 区分「该 SSID 存在但不在所选频段」与「完全没扫到」
+		other=$(printf '%s\n' "$scan_tsv" | awk -F'\t' -v s="$c_ssid" '$1==s{print $3; exit}')
+		if [ -n "$other" ] && [ "$c_band" != "auto" ]; then
+			if [ "$other" = "2.4g" ]; then ol="2.4G"; else ol="5G"; fi
+			conn_err band_not_found "该 Wi-Fi 当前只扫描到 ${ol} 频段，请改选 ${ol} 或重新扫描"
+		else
+			conn_err not_found "未找到该 Wi-Fi（信号太弱或不在范围内），请重新扫描"
+		fi
+		return 0
+	fi
+	s_ssid=$(printf '%s\n' "$line" | cut -f1)
+	s_bssid=$(printf '%s\n' "$line" | cut -f2)
+	s_band=$(printf '%s\n' "$line" | cut -f3)
+	s_ch=$(printf '%s\n' "$line" | cut -f4)
+	s_sig=$(printf '%s\n' "$line" | cut -f5)
+	s_enc=$(printf '%s\n' "$line" | cut -f6)
+	s_radio=$(printf '%s\n' "$line" | cut -f7)
+	s_qual=$(printf '%s\n' "$line" | cut -f8)
+
+	# 2) encryption / key validation
+	enc_l=$(printf '%s' "$s_enc" | tr 'A-Z' 'a-z')
+	uenc=""
+	case "$enc_l" in
+		*802.1x*|*eap*) conn_err unsupported_enc "该 Wi-Fi 使用企业认证（802.1X），暂不支持"; return 0 ;;
+		''|none|open) uenc=none ;;
+		*wep*) uenc=wep ;;
+		*wpa3*|*sae*)
+			case "$enc_l" in *wpa2*|*psk*) uenc=psk2 ;; *) uenc=sae ;; esac ;;
+		*wpa2*|*psk*) uenc=psk2 ;;
+		*wpa*) uenc=psk ;;
+		*) uenc=psk2 ;;
+	esac
+	if [ "$uenc" = "none" ]; then
+		c_key=""
+	else
+		if [ -z "$c_key" ]; then conn_err need_password "该 Wi-Fi 已加密，请输入密码"; return 0; fi
+		klen=${#c_key}
+		if [ "$uenc" = "wep" ]; then
+			case "$klen" in 5|13|10|26) ;; *) conn_err bad_password_len "WEP 密码长度应为 5 或 13 位"; return 0 ;; esac
+		elif [ "$uenc" = "sae" ]; then
+			[ "$klen" -lt 8 ] && { conn_err bad_password_len "WPA3 密码至少 8 位"; return 0; }
+		else
+			if [ "$klen" -lt 8 ] || [ "$klen" -gt 63 ]; then
+				if ! printf '%s' "$c_key" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+					conn_err bad_password_len "密码长度应为 8-63 位（或 64 位十六进制）"; return 0
+				fi
+			fi
+		fi
+	fi
+
+	# 3) target radio & dual-band plan
+	c_radio="$s_radio"
+	[ -z "$c_radio" ] && c_radio=$(radio_for_band "$s_band")
+	if [ -z "$c_radio" ]; then conn_err no_radio "未找到 ${s_band} 频段的无线设备"; return 0; fi
+	ap_r=$(ap_radio_main); ap_ss=$(ap_ssid_on_radio "$ap_r")
+	[ -z "$ap_r" ] && { conn_err no_ap_radio "未找到 Beryl 7 的广播无线设备"; return 0; }
+	if [ "$s_ch" = "0" ] || [ -z "$s_ch" ]; then s_ch=""; fi
+	if [ "$c_radio" = "$ap_r" ] && [ -z "$s_ch" ]; then
+		conn_err no_channel "未获取到上游信道，无法与 RA-5G 同频共存；请改连 2.4G 频段"; return 0
+	fi
+
+	# 4) backup wireless + previous settings
+	backup_wireless pre-connect
+	prev_ap_changed=$(cfg_get ap_radio_changed 0)
+	prev_ap_radio=$(cfg_get ap_changed_radio "")
+	prev_ap_orig=$(cfg_get ap_orig_channel "")
+	prev_sta_radio=$(cfg_get sta_radio "")
+	backup_file=$(ls -t "$BACKUP_DIR"/wireless.pre-connect-* 2>/dev/null | head -n 1)
+
+	# 5) network.wwan + firewall
+	net_changed=0
+	if ! iface_exists "$STA_IFACE"; then
+		uci -q set network."$STA_IFACE"=interface
+		uci -q set network."$STA_IFACE".proto=dhcp
+		net_changed=1
+	fi
+	[ "$(uci -q get network."$STA_IFACE".proto 2>/dev/null)" = "dhcp" ] || { uci -q set network."$STA_IFACE".proto=dhcp; net_changed=1; }
+	[ -n "$(uci -q get network."$STA_IFACE".metric 2>/dev/null)" ] || { uci -q set network."$STA_IFACE".metric=30; net_changed=1; }
+	[ "$net_changed" = "1" ] && uci -q commit network
+	zsec=""
+	for s in $(uci show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p'); do
+		if [ "$(uci -q get firewall."$s".name 2>/dev/null)" = "wan" ]; then zsec="$s"; break; fi
+	done
+	if [ -n "$zsec" ]; then
+		cur=$(uci -q get firewall."$zsec".network 2>/dev/null)
+		case " $cur " in
+			*" $STA_IFACE "*) ;;
+			*) uci -q add_list firewall."$zsec".network="$STA_IFACE"; uci -q commit firewall ;;
+		esac
+	fi
+
+	# 6) dual-band / AP channel handling
+	if [ "$prev_ap_changed" = "1" ] && [ -n "$prev_ap_radio" ] && [ -n "$prev_ap_orig" ] && [ "$prev_ap_radio" != "$c_radio" ]; then
+		uci -q set wireless."$prev_ap_radio".channel="$prev_ap_orig"
+	fi
+	if [ "$c_radio" = "$ap_r" ]; then
+		if [ "$prev_ap_changed" != "1" ] || [ "$prev_ap_radio" != "$c_radio" ]; then
+			orig_ch=$(uci -q get wireless."$c_radio".channel 2>/dev/null); [ -z "$orig_ch" ] && orig_ch="auto"
+			uci -q set beryl_switch.settings.ap_radio_changed=1
+			uci -q set beryl_switch.settings.ap_changed_radio="$c_radio"
+			uci -q set beryl_switch.settings.ap_orig_channel="$orig_ch"
+		fi
+		uci -q set wireless."$c_radio".channel="$s_ch"
+	else
+		if [ "$prev_ap_changed" = "1" ]; then
+			uci -q set beryl_switch.settings.ap_radio_changed=0
+			uci -q delete beryl_switch.settings.ap_changed_radio 2>/dev/null
+			uci -q delete beryl_switch.settings.ap_orig_channel 2>/dev/null
+		fi
+	fi
+
+	# 7) STA section
+	uci -q delete wireless."$STA_SEC" 2>/dev/null
+	uci -q set wireless."$STA_SEC"=wifi-iface
+	uci -q set wireless."$STA_SEC".device="$c_radio"
+	uci -q set wireless."$STA_SEC".network="$STA_IFACE"
+	uci -q set wireless."$STA_SEC".mode=sta
+	uci -q set wireless."$STA_SEC".ssid="$c_ssid"
+	uci -q set wireless."$STA_SEC".encryption="$uenc"
+	if [ "$uenc" != "none" ]; then uci -q set wireless."$STA_SEC".key="$c_key"; fi
+	uci -q set wireless."$STA_SEC".disabled=0
+	uci -q set wireless."$STA_SEC".band="$s_band"
+	uci -q commit wireless
+	uci -q set beryl_switch.settings.sta_radio="$c_radio"
+	uci -q commit beryl_switch
+
+	# 8) reload and wait for association + DHCP
+	logstart=$(logread 2>/dev/null | wc -l | tr -d ' ')
+	rm -f "$PORTAL_CACHE" 2>/dev/null
+	wifi_reload
+	ubus call network.interface."$STA_IFACE" up >/dev/null 2>&1
+	i=0; got_ip=0; badpass=0; assoc=0
+	conn_wait=${BERYL_SWITCH_CONNECT_WAIT:-28}
+	while [ "$i" -lt "$conn_wait" ]; do
+		st=$(ubus call network.interface."$STA_IFACE" status 2>/dev/null)
+		up=$(printf '%s' "$st" | jsonfilter -e '@.up' 2>/dev/null)
+		ip=$(printf '%s' "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+		if [ "$up" = "true" ] && [ -n "$ip" ]; then got_ip=1; break; fi
+		if [ -n "$c_key" ]; then
+			newlog=$(logread 2>/dev/null | tail -n +$((logstart + 1)) 2>/dev/null)
+			if printf '%s' "$newlog" | grep -qiE '4-Way Handshake failed|WRONG_KEY|pre-shared key may be incorrect|CTRL-EVENT-ASSOC-REJECT|CTRL-EVENT-AUTH-REJECT'; then
+				badpass=1; break
+			fi
+		fi
+		if [ "$assoc" = "0" ]; then
+			sif=$(sta_ifname "$c_radio")
+			if [ -n "$sif" ]; then
+				lnk=$(iw dev "$sif" link 2>/dev/null)
+				case "$lnk" in *"Connected to"*) assoc=1 ;; esac
+			fi
+		fi
+		sleep 1; i=$((i + 1))
+	done
+
+	# rollback helper (restores wireless + previous settings + waits for AP)
+	# (inlined below because ash functions cannot easily share many locals)
+
+	if [ "$got_ip" = "1" ]; then
+		# verify RA-5G is still on air
+		if ! ap_ok_check "$ap_r" "$ap_ss"; then
+			[ -n "$backup_file" ] && cp "$backup_file" "$WIRELESS_CONF" 2>/dev/null
+			uci -q set beryl_switch.settings.ap_radio_changed="$prev_ap_changed"
+			if [ -n "$prev_ap_radio" ]; then uci -q set beryl_switch.settings.ap_changed_radio="$prev_ap_radio"; else uci -q delete beryl_switch.settings.ap_changed_radio 2>/dev/null; fi
+			if [ -n "$prev_ap_orig" ]; then uci -q set beryl_switch.settings.ap_orig_channel="$prev_ap_orig"; else uci -q delete beryl_switch.settings.ap_orig_channel 2>/dev/null; fi
+			if [ -n "$prev_sta_radio" ]; then uci -q set beryl_switch.settings.sta_radio="$prev_sta_radio"; else uci -q delete beryl_switch.settings.sta_radio 2>/dev/null; fi
+			uci -q commit beryl_switch
+			wifi_reload
+			ubus call network.interface."$STA_IFACE" down >/dev/null 2>&1
+			conn_err ap_lost "上游已连上，但 RA-5G 广播丢失（同频段 STA+AP 共存失败），已自动回滚无线配置；建议改连该 Wi-Fi 的 2.4G 频段"
+			return 0
+		fi
+		# captive portal probe through wwan
+		set -- $(portal_probe_wwan)
+		portal="${1:-0}"; internet="${2:-0}"
+		printf '%s %s %s' "$portal" "$internet" "$(date +%s)" > "$PORTAL_CACHE" 2>/dev/null
+		# persist settings / remembered upstream
+		if [ "$c_remember" != "0" ]; then
+			save_upstream "$c_ssid" "$c_key" "$s_band" "$uenc"
+		fi
+		uci -q set beryl_switch.settings.last_ssid="$c_ssid"
+		uci -q set beryl_switch.settings.last_band="$s_band"
+		last_error_clear
+		# link info
+		sif=$(sta_ifname "$c_radio"); [ -z "$sif" ] && sif=$(iface_dev "$STA_IFACE")
+		lnk=$(iw dev "$sif" link 2>/dev/null)
+		l_sig=$(printf '%s\n' "$lnk" | sed -n 's/^[[:space:]]*signal: \(-\{0,1\}[0-9][0-9]*\).*/\1/p' | head -n 1)
+		[ -z "$l_sig" ] && l_sig="$s_sig"
+		ip4=$(iface_ipv4 "$STA_IFACE")
+		gw=$(route_via_for_dev "$(iface_dev "$STA_IFACE")")
+		if [ "$s_band" = "2.4g" ]; then b_label="2.4G"; else b_label="5G"; fi
+		same=false; [ "$c_radio" = "$ap_r" ] && same=true
+		warn=""
+		if [ "$same" = "true" ]; then
+			warn="上游使用 5G 且与 RA-5G 同在 ${ap_r}（同频段 STA+AP 共存）：RA-5G 已跟随上游信道 ${s_ch}，速度可能下降；建议改连该网络的 2.4G 频段（上游连 2.4G、广播用 5G）。"
+		fi
+		pmsg=""
+		if [ "$portal" = "1" ]; then pmsg="需要网页认证，连上 RA-5G 后用浏览器打开任意网页登录"; fi
+		imsg=""
+		if [ "$portal" != "1" ] && [ "$internet" != "1" ]; then imsg="已连接上游 Wi-Fi，但当前无法访问外网"; fi
+		msg="已连接上游 Wi-Fi「${c_ssid}」（${b_label}）：IP ${ip4}"
+		[ -n "$pmsg" ] && msg="$msg。$pmsg"
+		[ -n "$imsg" ] && msg="$msg。$imsg"
+		CONN_JSON="{\"ssid\":\"$(json_esc "$c_ssid")\",\"bssid\":\"$(json_esc "$s_bssid")\",\"band\":\"$b_label\",\"band_key\":\"$s_band\",\"channel\":$(jnum "$s_ch"),\"signal\":$(jnum "$l_sig"),\"radio\":\"$(json_esc "$c_radio")\",\"ap_radio\":\"$(json_esc "$ap_r")\",\"same_band\":$same,\"ip\":\"$(json_esc "$ip4")\",\"gateway\":\"$(json_esc "$gw")\",\"portal\":$( [ "$portal" = "1" ] && echo true || echo false ),\"internet\":$( [ "$internet" = "1" ] && echo true || echo false ),\"portal_message\":\"$(json_esc "$pmsg")\",\"internet_message\":\"$(json_esc "$imsg")\",\"warning\":\"$(json_esc "$warn")\",\"message\":\"$(json_esc "$msg")\"}"
+		CONN_OK=1
+		return 0
+	fi
+
+	# failure: rollback
+	[ -n "$backup_file" ] && cp "$backup_file" "$WIRELESS_CONF" 2>/dev/null
+	uci -q set beryl_switch.settings.ap_radio_changed="$prev_ap_changed"
+	if [ -n "$prev_ap_radio" ]; then uci -q set beryl_switch.settings.ap_changed_radio="$prev_ap_radio"; else uci -q delete beryl_switch.settings.ap_changed_radio 2>/dev/null; fi
+	if [ -n "$prev_ap_orig" ]; then uci -q set beryl_switch.settings.ap_orig_channel="$prev_ap_orig"; else uci -q delete beryl_switch.settings.ap_orig_channel 2>/dev/null; fi
+	if [ -n "$prev_sta_radio" ]; then uci -q set beryl_switch.settings.sta_radio="$prev_sta_radio"; else uci -q delete beryl_switch.settings.sta_radio 2>/dev/null; fi
+	uci -q commit beryl_switch
+	wifi_reload
+	ubus call network.interface."$STA_IFACE" down >/dev/null 2>&1
+	j=0
+	while [ "$j" -lt 12 ]; do
+		ap_ok_check "$ap_r" "$ap_ss" && break
+		sleep 1; j=$((j + 1))
+	done
+	if [ "$badpass" = "1" ]; then
+		conn_err bad_password "密码错误，请检查后重新输入"
+	elif [ "$assoc" = "1" ]; then
+		conn_err dhcp_timeout "已连上 Wi-Fi 但未获取到 IP 地址（上游 DHCP 无响应，或该网络需要网页认证）"
+	elif [ -n "$c_key" ]; then
+		conn_err timeout "连接超时：未能在信号范围内连上该 Wi-Fi（信号弱、密码错误或加密方式不兼容）"
+	else
+		conn_err timeout "连接超时：未能在信号范围内连上该 Wi-Fi（信号弱或上游无响应）"
+	fi
+	return 0
+}
+
+action_wifi_connect() {
+	ssid=$(jget ssid "$BODY")
+	key=$(jget key "$BODY")
+	band=$(jget band "$BODY")
+	remember=$(jget remember "$BODY")
+	[ -z "$band" ] && band=auto
+	[ "$remember" = "false" ] && remember=0
+	[ -z "$remember" ] && remember=1
+	wifi_connect_internal "$ssid" "$key" "$band" "$remember"
+	if [ "$CONN_OK" = "1" ]; then
+		respond "200 OK" "{\"ok\":true,\"remembered\":$( [ "$remember" != "0" ] && echo true || echo false ),${CONN_JSON#\{}"
+	else
+		last_error_set "$CONN_ERR_CODE" "$CONN_ERR_MSG"
+		respond "200 OK" "{\"ok\":false,\"error\":\"$(json_esc "$CONN_ERR_CODE")\",\"message\":\"$(json_esc "$CONN_ERR_MSG")\",\"restored\":true}"
+	fi
+}
+
+action_wifi_saved() {
+	wifi_relay_compute
+	items=""; cnt=0
+	for s in $(upstream_sections); do
+		ss=$(uci -q get beryl_switch."$s".ssid 2>/dev/null)
+		bd=$(uci -q get beryl_switch."$s".band 2>/dev/null)
+		en=$(uci -q get beryl_switch."$s".encryption 2>/dev/null)
+		ts=$(uci -q get beryl_switch."$s".ts 2>/dev/null)
+		if [ "$bd" = "2.4g" ]; then bl="2.4G"; else bl="5G"; fi
+		connected=false; [ "$W_CONNECTED" = "1" ] && [ "$W_SSID" = "$ss" ] && connected=true
+		[ "$cnt" -gt 0 ] && items="$items,"
+		items="$items{\"ssid\":\"$(json_esc "$ss")\",\"band\":\"$bl\",\"band_key\":\"$(json_esc "$bd")\",\"encryption\":\"$(json_esc "$en")\",\"ts\":$(jnum "$ts"),\"connected\":$connected}"
+		cnt=$((cnt + 1))
+	done
+	respond "200 OK" "{\"ok\":true,\"count\":$cnt,\"saved\":[$items],\"connected_ssid\":\"$(json_esc "$W_SSID")\"}"
+}
+
+action_wifi_reconnect() {
+	ssid=$(jget ssid "$BODY")
+	[ -z "$ssid" ] && { respond "400 Bad Request" '{"ok":false,"error":"need_ssid","message":"缺少 SSID"}'; return; }
+	sec=$(find_upstream_by_ssid "$ssid")
+	if [ -z "$sec" ]; then
+		respond "200 OK" "{\"ok\":false,\"error\":\"not_saved\",\"message\":\"没有记住该网络，请先扫描并连接\"}"
+		return
+	fi
+	key=$(uci -q get beryl_switch."$sec".key 2>/dev/null)
+	band=$(uci -q get beryl_switch."$sec".band 2>/dev/null)
+	[ -z "$band" ] && band=auto
+	wifi_connect_internal "$ssid" "$key" "$band" 1
+	if [ "$CONN_OK" = "1" ]; then
+		respond "200 OK" "{\"ok\":true,\"reconnected\":true,${CONN_JSON#\{}"
+	else
+		last_error_set "$CONN_ERR_CODE" "$CONN_ERR_MSG"
+		respond "200 OK" "{\"ok\":false,\"error\":\"$(json_esc "$CONN_ERR_CODE")\",\"message\":\"$(json_esc "$CONN_ERR_MSG")\",\"restored\":true}"
+	fi
+}
+
+# wifi_disconnect_core: fills DISC_OK / DISC_MSG
+wifi_disconnect_core() {
+	DISC_OK=1; DISC_MSG=""
+	has_sta=0
+	[ "$(uci -q get wireless."$STA_SEC" 2>/dev/null)" = "wifi-iface" ] && has_sta=1
+	if [ "$has_sta" = "0" ] && ! iface_up "$STA_IFACE"; then
+		DISC_MSG="当前未连接 Wi-Fi 中转"
+		return 0
+	fi
+	backup_wireless pre-disconnect
+	ap_r=$(ap_radio_main); ap_ss=$(ap_ssid_on_radio "$ap_r")
+	if [ "$(cfg_get ap_radio_changed 0)" = "1" ]; then
+		pr=$(cfg_get ap_changed_radio ""); oc=$(cfg_get ap_orig_channel "")
+		if [ -n "$pr" ] && [ -n "$oc" ]; then uci -q set wireless."$pr".channel="$oc"; fi
+	fi
+	uci -q delete wireless."$STA_SEC" 2>/dev/null
+	uci -q set beryl_switch.settings.ap_radio_changed=0
+	uci -q delete beryl_switch.settings.ap_changed_radio 2>/dev/null
+	uci -q delete beryl_switch.settings.ap_orig_channel 2>/dev/null
+	uci -q delete beryl_switch.settings.sta_radio 2>/dev/null
+	uci -q commit wireless
+	uci -q commit beryl_switch
+	rm -f "$PORTAL_CACHE" 2>/dev/null
+	wifi_reload
+	ubus call network.interface."$STA_IFACE" down >/dev/null 2>&1
+	j=0; ap_ok=0
+	while [ "$j" -lt 12 ]; do
+		if ap_ok_check "$ap_r" "$ap_ss"; then ap_ok=1; break; fi
+		sleep 1; j=$((j + 1))
+	done
+	if [ "$ap_ok" != "1" ]; then
+		# fall back to the install-time baseline (no STA, original AP channel)
+		if [ -f "$BACKUP_DIR/wireless.orig" ]; then
+			cp "$BACKUP_DIR/wireless.orig" "$WIRELESS_CONF" 2>/dev/null
+			wifi_reload
+			j=0
+			while [ "$j" -lt 12 ]; do
+				if ap_ok_check "$ap_r" "$ap_ss"; then ap_ok=1; break; fi
+				sleep 1; j=$((j + 1))
+			done
+		fi
+	fi
+	if [ "$ap_ok" != "1" ]; then
+		DISC_OK=0
+		DISC_MSG="断开后 RA-5G 广播未恢复，已尝试用基线配置回滚，请检查 Beryl 7 无线状态"
+		return 0
+	fi
+	sleep 2
+	bd=$(best_default | awk '{print $2}')
+	DISC_MSG="已断开上游 Wi-Fi 并关闭 STA；RA-5G 广播正常；当前默认路由：${bd:-无}"
+	return 0
+}
+
+action_wifi_disconnect() {
+	wifi_disconnect_core
+	if [ "$DISC_OK" = "1" ]; then
+		respond "200 OK" "{\"ok\":true,\"message\":\"$(json_esc "$DISC_MSG")\"}"
+	else
+		respond "200 OK" "{\"ok\":false,\"error\":\"ap_lost\",\"message\":\"$(json_esc "$DISC_MSG")\"}"
+	fi
+}
+
+action_wifi_forget() {
+	ssid=$(jget ssid "$BODY")
+	[ -z "$ssid" ] && { respond "400 Bad Request" '{"ok":false,"error":"need_ssid","message":"缺少 SSID"}'; return; }
+	sec=$(find_upstream_by_ssid "$ssid")
+	[ -z "$sec" ] && { respond "200 OK" "{\"ok\":false,\"error\":\"not_found\",\"message\":\"没有记住该网络\"}"; return; }
+	disc_note=""
+	wifi_relay_compute
+	if [ "$W_CONNECTED" = "1" ] && [ "$W_SSID" = "$ssid" ]; then
+		wifi_disconnect_core
+		if [ "$DISC_OK" = "1" ]; then disc_note="已同时断开当前连接。"; else disc_note="断开连接时出现问题：$DISC_MSG"; fi
+	fi
+	sec=$(find_upstream_by_ssid "$ssid")
+	[ -n "$sec" ] && uci -q delete beryl_switch."$sec" 2>/dev/null
+	uci -q commit beryl_switch
+	respond "200 OK" "{\"ok\":true,\"message\":\"$(json_esc "已删除记住的网络「${ssid}」。${disc_note}")\"}"
+}
+
+# ---------- dispatch ----------
+
+ACTION=""
+BODY=""
+if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
+	BODY=$(read_body)
+	ACTION=$(jget action "$BODY")
+else
+	ACTION=$(printf '%s' "${QUERY_STRING:-}" | tr '&' '\n' | sed -n 's/^action=//p' | head -n 1)
+fi
+[ -z "$ACTION" ] && ACTION=status
+
+case "$ACTION" in
+	status)
+		action_status
+		;;
+	switch|restore|mode|order|wifi_scan|wifi_connect|wifi_disconnect|wifi_saved|wifi_reconnect|wifi_forget)
+		# No passcode by design (personal use, LAN only). Zero-input guard:
+		# requests coming from outside 192.168.10.x are refused.
+		client_in_lan || { respond "403 Forbidden" "{\"ok\":false,\"error\":\"not_in_lan\",\"message\":\"仅允许局域网 192.168.10.x 访问\",\"client_ip\":\"$(json_esc "${REMOTE_ADDR:-}")\"}"; exit 0; }
+		[ "${REQUEST_METHOD:-GET}" = "POST" ] || { respond "405 Method Not Allowed" '{"ok":false,"error":"method_not_allowed"}'; exit 0; }
+		if mkdir "$LOCK_DIR" 2>/dev/null; then
+			trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT INT TERM
+			case "$ACTION" in
+				switch) action_switch ;;
+				restore) action_restore ;;
+				mode) action_mode ;;
+				order) action_order ;;
+				wifi_scan) action_wifi_scan ;;
+				wifi_connect) action_wifi_connect ;;
+				wifi_disconnect) action_wifi_disconnect ;;
+				wifi_saved) action_wifi_saved ;;
+				wifi_reconnect) action_wifi_reconnect ;;
+				wifi_forget) action_wifi_forget ;;
+			esac
+			rmdir "$LOCK_DIR" 2>/dev/null
+			trap - EXIT INT TERM
+		else
+			respond "409 Conflict" '{"ok":false,"error":"busy","message":"另一个操作正在进行，请稍后再试"}'
+		fi
+		;;
+	*)
+		respond "400 Bad Request" '{"ok":false,"error":"unknown_action"}'
+		;;
+esac
+exit 0
